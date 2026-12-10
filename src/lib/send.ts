@@ -34,8 +34,16 @@
 //    API ever grew a credential on a hold, it would not reach the agent.
 // 🛑 Log or echo the key.
 
-import { readFileSync, statSync } from "node:fs";
-import { basename, extname, isAbsolute } from "node:path";
+import {
+  closeSync,
+  constants as fsConstants,
+  fstatSync,
+  openSync,
+  readSync,
+  realpathSync,
+  statSync,
+} from "node:fs";
+import { basename, extname, isAbsolute, resolve, sep } from "node:path";
 
 export const DEFAULT_API_URL = "https://app.radmail.ai";
 /** The only path this client ever requests. */
@@ -107,71 +115,161 @@ export function serverCountedBytes(bytes: number): number {
 }
 
 export type LoadAttachmentsResult =
-  | { ok: true; attachments: WireAttachment[]; totalBytes: number }
+  | { ok: true; attachments: WireAttachment[]; sources: string[]; totalBytes: number }
   | { ok: false; error: string; detail: string };
+
+/** The env var naming the only folders attachments may come from. */
+export const ATTACHMENT_ROOTS_ENV = "RADMAIL_ATTACHMENT_ROOTS";
+
+/**
+ * The operator's attachment roots, each realpath'd. Colon-separated absolute
+ * folders; a relative or missing entry is dropped. Empty = attachments OFF.
+ */
+export function attachmentRoots(env: NodeJS.ProcessEnv = process.env): Array<{ raw: string; real: string }> {
+  const out: Array<{ raw: string; real: string }> = [];
+  for (const part of (env[ATTACHMENT_ROOTS_ENV] ?? "").split(":")) {
+    const raw = part.trim();
+    if (!raw || !isAbsolute(raw)) continue;
+    try {
+      const real = realpathSync(raw);
+      if (statSync(real).isDirectory()) out.push({ raw: resolve(raw), real });
+    } catch {
+      // a root that does not exist allows nothing
+    }
+  }
+  return out;
+}
+
+/** Is `p` the folder `root` or inside it? Separator-safe: /foo/bar-evil is not inside /foo/bar. PURE. */
+export function isInside(p: string, root: string): boolean {
+  if (p === root) return true;
+  return p.startsWith(root.endsWith(sep) ? root : root + sep);
+}
+
+/**
+ * Any path segment (below whichever root `p` sits in, or the whole path when it
+ * sits in none) that starts with "." — a hidden file or folder, ".", or "..".
+ */
+function dotSegment(p: string, roots: string[]): string | null {
+  const root = roots.filter((r) => isInside(p, r)).sort((x, y) => y.length - x.length)[0];
+  const rest = root ? p.slice(root.length) : p;
+  return rest.split(sep).find((seg) => seg.startsWith(".")) ?? null;
+}
+
+/**
+ * Read at most `cap + 1` bytes from an open handle, so a file that grew, a
+ * device or anything endless can never be read past the budget. Exported for
+ * tests.
+ */
+export function readCapped(fd: number, cap: number): Buffer {
+  const want = cap + 1;
+  const buf = Buffer.alloc(want);
+  let got = 0;
+  while (got < want) {
+    const n = readSync(fd, buf, got, want - got, null);
+    if (n === 0) break;
+    got += n;
+  }
+  return buf.subarray(0, got);
+}
 
 /**
  * Read local files into the API's attachment shape. Refuses — before anything
- * is sent — a relative path, a missing file, a directory, an empty file, more
- * than ATTACHMENT_MAX_COUNT files, or a total over ATTACHMENT_TOTAL_MAX_BYTES.
- * Sizes are checked with stat() before any file is read.
+ * is sent — when the operator set no RADMAIL_ATTACHMENT_ROOTS; a relative path;
+ * a path whose real location (symlinks resolved) is outside every root; any
+ * hidden ("."-prefixed) segment, before or after resolving; a missing file; a
+ * directory, FIFO, device or anything not a regular file; an empty file; more
+ * than ATTACHMENT_MAX_COUNT files; or a total over ATTACHMENT_TOTAL_MAX_BYTES.
+ * Each file is opened ONCE; type and size come from that handle (fstat) and at
+ * most the remaining budget + 1 byte is read from it.
  */
-export function loadAttachments(reqs: AttachmentRequest[]): LoadAttachmentsResult {
+export function loadAttachments(reqs: AttachmentRequest[], env: NodeJS.ProcessEnv = process.env): LoadAttachmentsResult {
   const fail = (error: string, detail: string): LoadAttachmentsResult => ({
     ok: false,
     error,
     detail: `${detail} Nothing was sent.`,
   });
+  const roots = attachmentRoots(env);
+  if (roots.length === 0) {
+    return fail(
+      "attachments_not_enabled",
+      `This server sends no attachments until its operator sets ${ATTACHMENT_ROOTS_ENV} to the folder(s) files may be ` +
+        "attached from (colon-separated absolute paths) and restarts it.",
+    );
+  }
   if (reqs.length > ATTACHMENT_MAX_COUNT) {
     return fail("too_many_attachments", `${reqs.length} attachments; RadMail accepts at most ${ATTACHMENT_MAX_COUNT}.`);
   }
-  const sized: Array<{ req: AttachmentRequest; size: number }> = [];
+  const rawRoots = roots.flatMap((r) => [r.raw, r.real]);
+  const realRoots = roots.map((r) => r.real);
+  const attachments: WireAttachment[] = [];
+  const sources: string[] = [];
   let total = 0;
   for (const req of reqs) {
     const p = req.path;
     if (!isAbsolute(p)) return fail("attachment_path_not_absolute", `Attachment path "${p}" is not absolute; give the full path.`);
-    let st;
+    const asked = resolve(p);
+    if (dotSegment(asked, rawRoots) !== null || p.split(sep).some((seg) => seg === "." || seg === "..")) {
+      return fail("attachment_hidden_path", `"${p}" goes through a hidden ("."-named) file or folder; those are never attached.`);
+    }
+    let real: string;
     try {
-      st = statSync(p);
+      real = realpathSync(asked);
     } catch {
       return fail("attachment_not_found", `No file at "${p}".`);
     }
-    if (st.isDirectory()) return fail("attachment_is_directory", `"${p}" is a directory, not a file.`);
-    if (!st.isFile()) return fail("attachment_not_a_file", `"${p}" is not a regular file.`);
-    if (st.size === 0) return fail("attachment_empty", `"${p}" is empty; RadMail refuses an empty attachment.`);
-    total += serverCountedBytes(st.size);
-    if (total > ATTACHMENT_TOTAL_MAX_BYTES) {
+    if (!realRoots.some((r) => isInside(real, r))) {
       return fail(
-        "attachments_too_large",
-        `Attachments total more than ${ATTACHMENT_TOTAL_MAX_BYTES} bytes (3 MiB), RadMail's limit for one email ` +
-          `(reached at "${p}", ${st.size} bytes). Send a smaller file or share a link instead.`,
+        "attachment_outside_roots",
+        `"${p}" is not inside a folder this server may attach from (${ATTACHMENT_ROOTS_ENV}). Copy the file into one first.`,
       );
     }
-    sized.push({ req, size: st.size });
-  }
-  const attachments: WireAttachment[] = [];
-  let read = 0;
-  for (const { req } of sized) {
+    if (dotSegment(real, realRoots) !== null) {
+      return fail("attachment_hidden_path", `"${p}" resolves through a hidden ("."-named) file or folder; those are never attached.`);
+    }
+    let fd: number;
+    try {
+      // O_NONBLOCK: opening a FIFO must not wait for a writer. O_NOFOLLOW: the
+      // resolved path must not have been swapped for a symlink since.
+      fd = openSync(real, fsConstants.O_RDONLY | fsConstants.O_NONBLOCK | fsConstants.O_NOFOLLOW);
+    } catch (e) {
+      return fail("attachment_unreadable", `Could not open "${p}" (${e instanceof Error ? e.message : String(e)}).`);
+    }
     let buf: Buffer;
     try {
-      buf = readFileSync(req.path);
+      const st = fstatSync(fd);
+      if (st.isDirectory()) return fail("attachment_is_directory", `"${p}" is a directory, not a file.`);
+      if (!st.isFile()) return fail("attachment_not_a_file", `"${p}" is not a regular file.`);
+      const remaining = ATTACHMENT_TOTAL_MAX_BYTES - total;
+      // Largest raw size the server would still count within the remaining budget.
+      const cap = Math.floor(remaining / 3) * 3;
+      buf = readCapped(fd, cap);
+      if (buf.length > cap) {
+        return fail(
+          "attachments_too_large",
+          `Attachments total more than ${ATTACHMENT_TOTAL_MAX_BYTES} bytes (3 MiB), RadMail's limit for one email ` +
+            `(reached at "${p}"). Send a smaller file or share a link instead.`,
+        );
+      }
     } catch (e) {
-      return fail("attachment_unreadable", `Could not read "${req.path}" (${e instanceof Error ? e.message : String(e)}).`);
+      return fail("attachment_unreadable", `Could not read "${p}" (${e instanceof Error ? e.message : String(e)}).`);
+    } finally {
+      closeSync(fd);
     }
-    if (buf.length === 0) return fail("attachment_empty", `"${req.path}" is empty; RadMail refuses an empty attachment.`);
-    read += serverCountedBytes(buf.length);
-    // The file may have grown between stat() and read(): check again on what was read.
-    if (read > ATTACHMENT_TOTAL_MAX_BYTES) {
-      return fail("attachments_too_large", `Attachments total more than ${ATTACHMENT_TOTAL_MAX_BYTES} bytes (3 MiB), RadMail's limit for one email.`);
+    if (buf.length === 0) return fail("attachment_empty", `"${p}" is empty; RadMail refuses an empty attachment.`);
+    total += serverCountedBytes(buf.length);
+    const filename = req.filename?.trim() || basename(real);
+    if (filename.startsWith(".") || /[\\/]/.test(filename)) {
+      return fail("attachment_bad_filename", `Attachment name "${filename}" may not start with "." or contain a slash.`);
     }
-    const filename = req.filename?.trim() || basename(req.path);
     attachments.push({
       filename,
       contentType: req.contentType?.trim() || contentTypeFor(filename),
       contentBase64: buf.toString("base64"),
     });
+    sources.push(real);
   }
-  return { ok: true, attachments, totalBytes: read };
+  return { ok: true, attachments, sources, totalBytes: total };
 }
 
 export interface SendConfig {

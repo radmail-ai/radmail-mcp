@@ -9,7 +9,8 @@
 
 import { test, beforeEach, afterEach, describe } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, mkdtempSync, mkdirSync, openSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { z } from "zod";
 import { dirname, join } from "node:path";
@@ -21,8 +22,10 @@ import {
   ATTACHMENT_MAX_COUNT,
   ATTACHMENT_TOTAL_MAX_BYTES,
   contentTypeFor,
+  isInside,
   loadAttachments,
   mapSendResponse,
+  readCapped,
   serverCountedBytes,
   reviewUrlFor,
   SEND_PATH,
@@ -59,8 +62,9 @@ function serve(res: () => Response) {
 const saved: Record<string, string | undefined> = {};
 beforeEach(() => {
   calls.length = 0;
-  for (const k of ["RADMAIL_SEND_API_KEY", "RADMAIL_API_KEY", "RADMAIL_API_URL", "RADMAIL_SEND_TOOL"]) saved[k] = process.env[k];
+  for (const k of ["RADMAIL_SEND_API_KEY", "RADMAIL_API_KEY", "RADMAIL_API_URL", "RADMAIL_SEND_TOOL", "RADMAIL_ATTACHMENT_ROOTS"]) saved[k] = process.env[k];
   process.env.RADMAIL_SEND_API_KEY = KEY;
+  delete process.env.RADMAIL_ATTACHMENT_ROOTS;
   delete process.env.RADMAIL_API_URL;
   delete process.env.RADMAIL_API_KEY;
 });
@@ -350,18 +354,25 @@ describe("where the tool exists", () => {
 });
 
 describe("attachments", () => {
-  let dir = "";
+  let base = "";
+  let dir = ""; // the attachment root
+  let env: NodeJS.ProcessEnv = {};
   beforeEach(() => {
-    dir = mkdtempSync(join(tmpdir(), "radmail-mcp-attach-"));
+    base = mkdtempSync(join(tmpdir(), "radmail-mcp-attach-"));
+    dir = join(base, "root");
+    mkdirSync(dir);
+    env = { RADMAIL_ATTACHMENT_ROOTS: dir };
   });
   afterEach(() => {
-    rmSync(dir, { recursive: true, force: true });
+    rmSync(base, { recursive: true, force: true });
   });
-  const file = (name: string, content: string | Buffer) => {
-    const p = join(dir, name);
+  const file = (name: string, content: string | Buffer, under = dir) => {
+    const p = join(under, name);
     writeFileSync(p, content);
     return p;
   };
+  const load = (reqs: Array<{ path: string; filename?: string; contentType?: string }>) => loadAttachments(reqs, env);
+  const err = (r: ReturnType<typeof loadAttachments>) => (r.ok ? "ok" : r.error);
   const schema = z.object(SEND_TOOL_DEF.inputSchema);
 
   test("schema: accepts path-only and path+filename+contentType items, and no attachments at all", () => {
@@ -405,20 +416,118 @@ describe("attachments", () => {
     assert.equal(contentTypeFor("a.weird"), "application/octet-stream");
   });
 
+  test("roots: no RADMAIL_ATTACHMENT_ROOTS → every attachment refused; inside a root → ok", () => {
+    const p = file("ok.txt", "hi");
+    assert.equal(err(loadAttachments([{ path: p }], {})), "attachments_not_enabled");
+    assert.equal(err(loadAttachments([{ path: p }], { RADMAIL_ATTACHMENT_ROOTS: "" })), "attachments_not_enabled");
+    assert.equal(err(loadAttachments([{ path: p }], { RADMAIL_ATTACHMENT_ROOTS: "relative/dir" })), "attachments_not_enabled");
+    assert.equal(err(loadAttachments([{ path: p }], { RADMAIL_ATTACHMENT_ROOTS: join(base, "missing") })), "attachments_not_enabled");
+    // 🎯 CONTROL: the same file under the configured root loads, and several roots work.
+    assert.equal(err(load([{ path: p }])), "ok");
+    const other = join(base, "other");
+    mkdirSync(other);
+    const q = file("q.txt", "q", other);
+    assert.equal(err(loadAttachments([{ path: q }], { RADMAIL_ATTACHMENT_ROOTS: `${dir}:${other}` })), "ok");
+    assert.equal(err(load([{ path: q }])), "attachment_outside_roots");
+  });
+
+  test("roots: a file outside every root is refused", () => {
+    const outside = file("secret.txt", "s", base);
+    assert.equal(err(load([{ path: outside }])), "attachment_outside_roots");
+  });
+
+  test("roots: a symlink inside the root pointing OUT of it is refused", () => {
+    const secret = file("id_rsa", "PRIVATE KEY", base);
+    const link = join(dir, "innocent.pdf");
+    symlinkSync(secret, link);
+    assert.equal(err(load([{ path: link }])), "attachment_outside_roots");
+    // A symlinked directory inside the root pointing out is refused too.
+    symlinkSync(base, join(dir, "up"));
+    assert.equal(err(load([{ path: join(dir, "up", "id_rsa") }])), "attachment_outside_roots");
+    // 🎯 CONTROL: a symlink that stays inside the root is fine.
+    const real = file("real.txt", "r");
+    symlinkSync(real, join(dir, "alias.txt"));
+    assert.equal(err(load([{ path: join(dir, "alias.txt") }])), "ok");
+  });
+
+  test("roots: the prefix trick (/x/root-evil for root /x/root) is refused", () => {
+    const evil = join(base, "root-evil");
+    mkdirSync(evil);
+    const p = file("a.txt", "a", evil);
+    assert.equal(err(load([{ path: p }])), "attachment_outside_roots");
+    assert.equal(isInside("/foo/bar-evil/x", "/foo/bar"), false);
+    assert.equal(isInside("/foo/bar/x", "/foo/bar"), true);
+    assert.equal(isInside("/foo/bar/x", "/foo/bar/"), true);
+    assert.equal(isInside("/x", "/"), true);
+  });
+
+  test("dot segments: a hidden file or folder, '.' or '..' is refused, before and after realpath", () => {
+    mkdirSync(join(dir, ".ssh"));
+    const hidden = file("id_rsa", "k", join(dir, ".ssh"));
+    assert.equal(err(load([{ path: hidden }])), "attachment_hidden_path");
+    assert.equal(err(load([{ path: file(".env", "SECRET=1") }])), "attachment_hidden_path");
+    const ok = file("ok.txt", "ok");
+    assert.equal(err(load([{ path: `${dir}/./ok.txt` }])), "attachment_hidden_path");
+    assert.equal(err(load([{ path: `${dir}/sub/../ok.txt` }])), "attachment_hidden_path");
+    // After realpath: an innocent name that resolves to a hidden file inside the root.
+    symlinkSync(join(dir, ".env"), join(dir, "notes.txt"));
+    assert.equal(err(load([{ path: join(dir, "notes.txt") }])), "attachment_hidden_path");
+    // 🎯 CONTROL: a dotted ROOT itself does not block files under it; only segments below it count.
+    const dottedRoot = join(base, ".outbox");
+    mkdirSync(dottedRoot);
+    const inDotted = file("report.pdf", "%PDF", dottedRoot);
+    assert.equal(err(loadAttachments([{ path: inDotted }], { RADMAIL_ATTACHMENT_ROOTS: dottedRoot })), "ok");
+    assert.equal(err(load([{ path: ok }])), "ok");
+  });
+
+  test("filename override may not be hidden or carry a slash", () => {
+    const p = file("a.txt", "a");
+    assert.equal(err(load([{ path: p, filename: ".bashrc" }])), "attachment_bad_filename");
+    assert.equal(err(load([{ path: p, filename: "x/y.pdf" }])), "attachment_bad_filename");
+    assert.equal(err(load([{ path: p, filename: "Invoice.pdf" }])), "ok");
+  });
+
   test("path refusals: relative, missing, directory, empty", () => {
-    const rel = loadAttachments([{ path: "docs/a.pdf" }]);
-    assert.equal(rel.ok, false);
-    assert.equal(!rel.ok && rel.error, "attachment_path_not_absolute");
-    const missing = loadAttachments([{ path: join(dir, "nope.pdf") }]);
-    assert.equal(!missing.ok && missing.error, "attachment_not_found");
+    assert.equal(err(load([{ path: "docs/a.pdf" }])), "attachment_path_not_absolute");
+    assert.equal(err(load([{ path: join(dir, "nope.pdf") }])), "attachment_not_found");
     mkdirSync(join(dir, "sub"));
-    const d = loadAttachments([{ path: join(dir, "sub") }]);
-    assert.equal(!d.ok && d.error, "attachment_is_directory");
-    const empty = loadAttachments([{ path: file("empty.txt", "") }]);
-    assert.equal(!empty.ok && empty.error, "attachment_empty");
+    assert.equal(err(load([{ path: join(dir, "sub") }])), "attachment_is_directory");
+    assert.equal(err(load([{ path: file("empty.txt", "") }])), "attachment_empty");
     // 🎯 CONTROL: a real absolute file loads.
-    const good = loadAttachments([{ path: file("ok.txt", "hi") }]);
-    assert.equal(good.ok, true);
+    assert.equal(err(load([{ path: file("ok.txt", "hi") }])), "ok");
+  });
+
+  test("not a regular file: a device (/dev/zero) is refused without reading it", () => {
+    const r = loadAttachments([{ path: "/dev/zero" }], { RADMAIL_ATTACHMENT_ROOTS: "/dev" });
+    assert.equal(err(r), "attachment_not_a_file");
+  });
+
+  test("not a regular file: a FIFO is refused without blocking", (t) => {
+    const fifo = join(dir, "pipe");
+    try {
+      execFileSync("mkfifo", [fifo], { stdio: "ignore" });
+    } catch {
+      t.skip("mkfifo unavailable");
+      return;
+    }
+    assert.equal(err(load([{ path: fifo }])), "attachment_not_a_file");
+  });
+
+  test("read cap: at most cap + 1 bytes are read from a handle, whatever its size", () => {
+    const big = file("big.bin", Buffer.alloc(100_000, 7));
+    const fd = openSync(big, "r");
+    try {
+      assert.equal(readCapped(fd, 10).length, 11);
+    } finally {
+      closeSync(fd);
+    }
+    const small = file("small.bin", Buffer.alloc(5, 1));
+    const fd2 = openSync(small, "r");
+    try {
+      assert.equal(readCapped(fd2, 10).length, 5, "a short file reads whole");
+    } finally {
+      closeSync(fd2);
+    }
   });
 
   test("size limit: a total over 3 MiB is refused; exactly at the limit passes", () => {
@@ -426,35 +535,39 @@ describe("attachments", () => {
     const a = file("a.bin", Buffer.alloc(half));
     const b = file("b.bin", Buffer.alloc(half));
     const c = file("c.bin", Buffer.alloc(1));
-    const atLimit = loadAttachments([{ path: a }, { path: b }]);
+    const atLimit = load([{ path: a }, { path: b }]);
     assert.equal(atLimit.ok, true);
     assert.equal(atLimit.ok && atLimit.totalBytes, ATTACHMENT_TOTAL_MAX_BYTES);
-    const over = loadAttachments([{ path: a }, { path: b }, { path: c }]);
-    assert.equal(over.ok, false);
-    assert.equal(!over.ok && over.error, "attachments_too_large");
+    const over = load([{ path: a }, { path: b }, { path: c }]);
+    assert.equal(err(over), "attachments_too_large");
     assert.match(!over.ok ? over.detail : "", /Nothing was sent/);
+    assert.equal(err(load([{ path: file("huge.bin", Buffer.alloc(ATTACHMENT_TOTAL_MAX_BYTES + 1)) }])), "attachments_too_large");
   });
 
   test("count limit: 11 files are refused before any is read", () => {
     const paths = Array.from({ length: ATTACHMENT_MAX_COUNT + 1 }, (_, i) => ({ path: file(`${i}.txt`, "x") }));
-    const r = loadAttachments(paths);
-    assert.equal(!r.ok && r.error, "too_many_attachments");
-    assert.equal(loadAttachments(paths.slice(0, ATTACHMENT_MAX_COUNT)).ok, true);
+    assert.equal(err(load(paths)), "too_many_attachments");
+    assert.equal(err(load(paths.slice(0, ATTACHMENT_MAX_COUNT))), "ok");
   });
 
   test("a refused attachment sends NOTHING (no request is made)", async () => {
     serve(() => json({ ok: true, status: "sent", requestId: REQ }, 201));
+    const p = file("ok.txt", "hi");
+    // No roots configured in the process env → refused, nothing sent.
+    const r0 = (await sendEmailTool({ ...ARGS, attachments: [{ path: p }] })) as Record<string, unknown>;
+    assert.equal(r0.outcome, "refused");
+    assert.equal(r0.error, "attachments_not_enabled");
+    process.env.RADMAIL_ATTACHMENT_ROOTS = dir;
     const r = (await sendEmailTool({ ...ARGS, attachments: [{ path: "relative.pdf" }] })) as Record<string, unknown>;
-    assert.equal(r.outcome, "refused");
     assert.equal(r.error, "attachment_path_not_absolute");
-    assert.equal(calls.length, 0, "no request when an attachment is refused");
     const big = file("big.bin", Buffer.alloc(ATTACHMENT_TOTAL_MAX_BYTES + 1));
     const r2 = (await sendEmailTool({ ...ARGS, attachments: [{ path: big }] })) as Record<string, unknown>;
     assert.equal(r2.error, "attachments_too_large");
-    assert.equal(calls.length, 0);
+    assert.equal(calls.length, 0, "no request when an attachment is refused");
   });
 
   test("payload: attachments go to the API as { filename, contentType, contentBase64 }", async () => {
+    process.env.RADMAIL_ATTACHMENT_ROOTS = dir;
     serve(() => json({ ok: true, status: "sent", requestId: REQ, sendId: "s_1" }, 201));
     const pdfBytes = Buffer.from("%PDF-1.4 fake pdf bytes \x00\x01\xff");
     const pdf = file("Invoice March.pdf", pdfBytes);
@@ -475,9 +588,15 @@ describe("attachments", () => {
     assert.deepEqual(Buffer.from(body.attachments[0].contentBase64, "base64"), pdfBytes);
     // The API's own base64 check passes.
     for (const a of body.attachments) assert.match(a.contentBase64, /^[A-Za-z0-9+/=\s]+$/);
-    // The response describes what went by name/size/type only — never the contents.
+    // The response names the real source file, size and type — never the contents.
     const described = r.attachments as Array<Record<string, unknown>>;
-    assert.deepEqual(described[0], { filename: "Invoice March.pdf", contentType: "application/pdf", sizeBytes: pdfBytes.length });
+    assert.deepEqual(described[0], {
+      filename: "Invoice March.pdf",
+      sourcePath: realpathSync(pdf),
+      contentType: "application/pdf",
+      sizeBytes: pdfBytes.length,
+    });
+    assert.equal(described[1].sourcePath, realpathSync(csv), "a renamed file still shows its real source");
     assert.equal(JSON.stringify(r).includes(pdfBytes.toString("base64")), false, "contents never echoed back");
   });
 
@@ -489,7 +608,9 @@ describe("attachments", () => {
     assert.equal("attachments" in JSON.parse(calls[1].body), false);
   });
 
-  test("the description says an attachment usually makes RadMail hold the send", () => {
-    assert.match(SEND_TOOL_DEF.description, /cannot see inside an attachment, so one usually makes it HOLD the send/);
+  test("the description tells the truth: no hold claim, and says how attachments are turned on", () => {
+    assert.doesNotMatch(SEND_TOOL_DEF.description, /usually makes it HOLD/i);
+    assert.match(SEND_TOOL_DEF.description, /does NOT by itself hold the send/);
+    assert.match(SEND_TOOL_DEF.description, /RADMAIL_ATTACHMENT_ROOTS/);
   });
 });

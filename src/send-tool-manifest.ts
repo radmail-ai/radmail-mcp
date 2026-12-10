@@ -15,8 +15,8 @@ export const SEND_TOOL_MANIFEST: FrozenManifest = {
   "tools": [
     {
       "name": "send_email",
-      "sha256": "a855fcaea46bd6e18a638a4e5568e1852950deb9c265b33c7332ed585c57fb5e"
+      "sha256": "ca5f9c2fb71aadf0f3f1a7745597af81d717baea32f3a4ddebdf52fc9010597f"
     }
   ],
-  "manifestSha256": "2deed0ced5e40ee91e764f45c7f1ad256af30087cf4320031dae208c2bd737f9"
+  "manifestSha256": "1a0f3c77e8208c2af1897a53ff80e14dbc90e3f3cd1ba1a6d19ad3aaf21fec00"
 };

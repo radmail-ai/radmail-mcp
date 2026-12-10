@@ -529,6 +529,17 @@ claude mcp add radmail \
 
 ⚖️ **Be exact about what this changes.** On a server with sending turned on, the *capability-absent* label above no longer describes sending: the capability exists and is narrowed by configuration (`config-restricted`), and a held send is a person approving a request. The five hard-stopped classes still cannot leave without that person. The safety block on every response says which kind of server you are talking to: a send-enabled server replaces the "never sends mail" sentence with a `sendSurface` statement rather than leaving a false one in place.
 
+**Attachments are off until you name the folders they may come from.** `send_email` takes `attachments: [{ path, filename?, contentType? }]`, reads each file on the machine running the server, and sends it base64-encoded to the v1 API (at most 10 files, 3 MiB in total). It refuses every attachment unless the operator sets `RADMAIL_ATTACHMENT_ROOTS` to one or more absolute folders, separated by colons:
+
+```bash
+claude mcp add radmail \
+  -e RADMAIL_SEND_TOOL=1 -e RADMAIL_SEND_API_KEY=tmk_... \
+  -e RADMAIL_ATTACHMENT_ROOTS="$HOME/Outbox:$HOME/Documents/Invoices" \
+  -- node /absolute/path/to/radmail-mcp/dist/src/index.js
+```
+
+Only a regular file whose real location (symlinks resolved) is inside one of those folders can be attached. A path with a hidden (`.`-named) file or folder anywhere below the root, a directory, a device or FIFO, and an empty file are all refused. Pick a dedicated folder: never a home directory, never a folder holding keys or app config (`~/.ssh`, `~/Library/Application Support/Claude`, which holds this server's own send key). An attachment does **not** by itself make RadMail hold the send: to the owner's team or an established contact it goes out at once, and RadMail does not scan attachment contents. The response names each file's real path, size and type, never its contents.
+
 The tool's description asks the agent to run its own correspondence review on the exact text before sending to anyone outside the owner's team — RadMail's gate catches machine-written tells and unthreaded replies, but it is not a substitute for a voice review.
 
 ## Opt-in: inbox actions (local stdio only)
