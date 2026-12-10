@@ -34,10 +34,145 @@
 //    API ever grew a credential on a hold, it would not reach the agent.
 // 🛑 Log or echo the key.
 
+import { readFileSync, statSync } from "node:fs";
+import { basename, extname, isAbsolute } from "node:path";
+
 export const DEFAULT_API_URL = "https://app.radmail.ai";
 /** The only path this client ever requests. */
 export const SEND_PATH = "/api/v1/send";
 const TIMEOUT_MS = 30_000;
+
+// ─── attachments ────────────────────────────────────────────────────────────
+// The v1 send API takes `attachments: [{ filename, contentType, contentBase64 }]`
+// (RadMail src/server/sendapi/service.ts validateSendInput). Its limits, copied
+// from src/server/sendapi/types.ts — keep in step with the server:
+/** ATTACHMENT_MAX_COUNT on the server. */
+export const ATTACHMENT_MAX_COUNT = 10;
+/** ATTACHMENT_TOTAL_MAX_BYTES on the server: 3 MiB decoded, summed over every file. */
+export const ATTACHMENT_TOTAL_MAX_BYTES = 3 * 1024 * 1024;
+
+/** One file the caller asked to attach: a local path, read by THIS server. */
+export interface AttachmentRequest {
+  path: string;
+  filename?: string;
+  contentType?: string;
+}
+
+/** One attachment exactly as the v1 API reads it. */
+export interface WireAttachment {
+  filename: string;
+  contentType: string;
+  contentBase64: string;
+}
+
+const CONTENT_TYPES: Record<string, string> = {
+  pdf: "application/pdf",
+  png: "image/png",
+  jpg: "image/jpeg",
+  jpeg: "image/jpeg",
+  gif: "image/gif",
+  webp: "image/webp",
+  heic: "image/heic",
+  svg: "image/svg+xml",
+  csv: "text/csv",
+  txt: "text/plain",
+  md: "text/markdown",
+  html: "text/html",
+  htm: "text/html",
+  json: "application/json",
+  xml: "application/xml",
+  zip: "application/zip",
+  ics: "text/calendar",
+  doc: "application/msword",
+  docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  xls: "application/vnd.ms-excel",
+  xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  ppt: "application/vnd.ms-powerpoint",
+  pptx: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+};
+
+/** Content type from a filename's extension; application/octet-stream when unknown. PURE. */
+export function contentTypeFor(filename: string): string {
+  const ext = extname(filename).slice(1).toLowerCase();
+  return CONTENT_TYPES[ext] ?? "application/octet-stream";
+}
+
+/**
+ * The size the SERVER counts for a file of `bytes` bytes: it measures
+ * floor(base64Length * 3 / 4), padding included, i.e. 3 * ceil(bytes / 3).
+ * Checking with the same arithmetic means a file we pass is never one it refuses.
+ */
+export function serverCountedBytes(bytes: number): number {
+  return 3 * Math.ceil(bytes / 3);
+}
+
+export type LoadAttachmentsResult =
+  | { ok: true; attachments: WireAttachment[]; totalBytes: number }
+  | { ok: false; error: string; detail: string };
+
+/**
+ * Read local files into the API's attachment shape. Refuses — before anything
+ * is sent — a relative path, a missing file, a directory, an empty file, more
+ * than ATTACHMENT_MAX_COUNT files, or a total over ATTACHMENT_TOTAL_MAX_BYTES.
+ * Sizes are checked with stat() before any file is read.
+ */
+export function loadAttachments(reqs: AttachmentRequest[]): LoadAttachmentsResult {
+  const fail = (error: string, detail: string): LoadAttachmentsResult => ({
+    ok: false,
+    error,
+    detail: `${detail} Nothing was sent.`,
+  });
+  if (reqs.length > ATTACHMENT_MAX_COUNT) {
+    return fail("too_many_attachments", `${reqs.length} attachments; RadMail accepts at most ${ATTACHMENT_MAX_COUNT}.`);
+  }
+  const sized: Array<{ req: AttachmentRequest; size: number }> = [];
+  let total = 0;
+  for (const req of reqs) {
+    const p = req.path;
+    if (!isAbsolute(p)) return fail("attachment_path_not_absolute", `Attachment path "${p}" is not absolute; give the full path.`);
+    let st;
+    try {
+      st = statSync(p);
+    } catch {
+      return fail("attachment_not_found", `No file at "${p}".`);
+    }
+    if (st.isDirectory()) return fail("attachment_is_directory", `"${p}" is a directory, not a file.`);
+    if (!st.isFile()) return fail("attachment_not_a_file", `"${p}" is not a regular file.`);
+    if (st.size === 0) return fail("attachment_empty", `"${p}" is empty; RadMail refuses an empty attachment.`);
+    total += serverCountedBytes(st.size);
+    if (total > ATTACHMENT_TOTAL_MAX_BYTES) {
+      return fail(
+        "attachments_too_large",
+        `Attachments total more than ${ATTACHMENT_TOTAL_MAX_BYTES} bytes (3 MiB), RadMail's limit for one email ` +
+          `(reached at "${p}", ${st.size} bytes). Send a smaller file or share a link instead.`,
+      );
+    }
+    sized.push({ req, size: st.size });
+  }
+  const attachments: WireAttachment[] = [];
+  let read = 0;
+  for (const { req } of sized) {
+    let buf: Buffer;
+    try {
+      buf = readFileSync(req.path);
+    } catch (e) {
+      return fail("attachment_unreadable", `Could not read "${req.path}" (${e instanceof Error ? e.message : String(e)}).`);
+    }
+    if (buf.length === 0) return fail("attachment_empty", `"${req.path}" is empty; RadMail refuses an empty attachment.`);
+    read += serverCountedBytes(buf.length);
+    // The file may have grown between stat() and read(): check again on what was read.
+    if (read > ATTACHMENT_TOTAL_MAX_BYTES) {
+      return fail("attachments_too_large", `Attachments total more than ${ATTACHMENT_TOTAL_MAX_BYTES} bytes (3 MiB), RadMail's limit for one email.`);
+    }
+    const filename = req.filename?.trim() || basename(req.path);
+    attachments.push({
+      filename,
+      contentType: req.contentType?.trim() || contentTypeFor(filename),
+      contentBase64: buf.toString("base64"),
+    });
+  }
+  return { ok: true, attachments, totalBytes: read };
+}
 
 export interface SendConfig {
   apiKey: string;
@@ -71,6 +206,7 @@ export interface SendInput {
   inReplyTo?: string;
   requestedBy?: string;
   idempotencyKey?: string;
+  attachments?: WireAttachment[];
 }
 
 export type SendOutcome =
@@ -222,6 +358,7 @@ export async function submitSend(input: SendInput, cfg: SendConfig): Promise<Sen
     subject: input.subject,
     markdown: input.markdown,
     ...(input.inReplyTo ? { inReplyTo: input.inReplyTo } : {}),
+    ...(input.attachments && input.attachments.length > 0 ? { attachments: input.attachments } : {}),
     requestedBy: input.requestedBy ?? "radmail-mcp send_email",
   };
 

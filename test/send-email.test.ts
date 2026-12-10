@@ -9,14 +9,21 @@
 
 import { test, beforeEach, afterEach, describe } from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { z } from "zod";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { sendEmailTool, SEND_TOOL_DEF, TOOL_DEFS } from "../src/tools.js";
 import {
   __setSendFetchForTests,
+  ATTACHMENT_MAX_COUNT,
+  ATTACHMENT_TOTAL_MAX_BYTES,
+  contentTypeFor,
+  loadAttachments,
   mapSendResponse,
+  serverCountedBytes,
   reviewUrlFor,
   SEND_PATH,
   sendToolRequested,
@@ -290,7 +297,7 @@ describe("🛑 nothing in the tool can release a held send", () => {
 
   test("the input schema has no field that could name a request to act on", () => {
     const fields = Object.keys(SEND_TOOL_DEF.inputSchema).sort();
-    assert.deepEqual(fields, ["agentId", "bcc", "cc", "from", "idempotencyKey", "inReplyTo", "markdown", "subject", "to"]);
+    assert.deepEqual(fields, ["agentId", "attachments", "bcc", "cc", "from", "idempotencyKey", "inReplyTo", "markdown", "subject", "to"]);
     // No requestId, no token, nothing that points at an existing send.
     for (const f of fields) assert.doesNotMatch(f, /request|token|confirm|release/i);
   });
@@ -339,5 +346,150 @@ describe("where the tool exists", () => {
     const r = (await sendEmailTool(ARGS)) as { safety: Record<string, unknown> };
     assert.deepEqual(r.safety, SAFETY_BLOCK_SEND_ENABLED);
     assert.equal("neverAutoSends" in r.safety, false, "a send-enabled server must not claim it never sends");
+  });
+});
+
+describe("attachments", () => {
+  let dir = "";
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), "radmail-mcp-attach-"));
+  });
+  afterEach(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const file = (name: string, content: string | Buffer) => {
+    const p = join(dir, name);
+    writeFileSync(p, content);
+    return p;
+  };
+  const schema = z.object(SEND_TOOL_DEF.inputSchema);
+
+  test("schema: accepts path-only and path+filename+contentType items, and no attachments at all", () => {
+    assert.equal(schema.safeParse(ARGS).success, true);
+    assert.equal(schema.safeParse({ ...ARGS, attachments: [{ path: "/tmp/a.pdf" }] }).success, true);
+    assert.equal(
+      schema.safeParse({ ...ARGS, attachments: [{ path: "/tmp/a.bin", filename: "Invoice.pdf", contentType: "application/pdf" }] }).success,
+      true,
+    );
+  });
+
+  test("schema: refuses an item with no path, an empty path, and more than the API's count", () => {
+    assert.equal(schema.safeParse({ ...ARGS, attachments: [{ filename: "a.pdf" }] }).success, false);
+    assert.equal(schema.safeParse({ ...ARGS, attachments: [{ path: "" }] }).success, false);
+    const many = Array.from({ length: ATTACHMENT_MAX_COUNT + 1 }, (_, i) => ({ path: `/tmp/${i}.txt` }));
+    assert.equal(schema.safeParse({ ...ARGS, attachments: many }).success, false);
+    // 🎯 CONTROL: exactly the limit passes.
+    assert.equal(schema.safeParse({ ...ARGS, attachments: many.slice(0, ATTACHMENT_MAX_COUNT) }).success, true);
+  });
+
+  test("limits match the v1 send API (10 files, 3 MiB decoded)", () => {
+    assert.equal(ATTACHMENT_MAX_COUNT, 10);
+    assert.equal(ATTACHMENT_TOTAL_MAX_BYTES, 3 * 1024 * 1024);
+    // The server counts floor(base64Len*3/4): padding included.
+    for (const n of [1, 2, 3, 4, 5, 1000, 3 * 1024 * 1024]) {
+      const b64 = Buffer.alloc(n).toString("base64");
+      assert.equal(serverCountedBytes(n), Math.floor((b64.length * 3) / 4), `n=${n}`);
+    }
+  });
+
+  test("contentType is inferred from the extension", () => {
+    assert.equal(contentTypeFor("a.pdf"), "application/pdf");
+    assert.equal(contentTypeFor("A.PNG"), "image/png");
+    assert.equal(contentTypeFor("a.jpg"), "image/jpeg");
+    assert.equal(contentTypeFor("a.jpeg"), "image/jpeg");
+    assert.equal(contentTypeFor("a.csv"), "text/csv");
+    assert.equal(contentTypeFor("a.txt"), "text/plain");
+    assert.equal(contentTypeFor("a.docx"), "application/vnd.openxmlformats-officedocument.wordprocessingml.document");
+    assert.equal(contentTypeFor("a.xlsx"), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
+    assert.equal(contentTypeFor("noext"), "application/octet-stream");
+    assert.equal(contentTypeFor("a.weird"), "application/octet-stream");
+  });
+
+  test("path refusals: relative, missing, directory, empty", () => {
+    const rel = loadAttachments([{ path: "docs/a.pdf" }]);
+    assert.equal(rel.ok, false);
+    assert.equal(!rel.ok && rel.error, "attachment_path_not_absolute");
+    const missing = loadAttachments([{ path: join(dir, "nope.pdf") }]);
+    assert.equal(!missing.ok && missing.error, "attachment_not_found");
+    mkdirSync(join(dir, "sub"));
+    const d = loadAttachments([{ path: join(dir, "sub") }]);
+    assert.equal(!d.ok && d.error, "attachment_is_directory");
+    const empty = loadAttachments([{ path: file("empty.txt", "") }]);
+    assert.equal(!empty.ok && empty.error, "attachment_empty");
+    // 🎯 CONTROL: a real absolute file loads.
+    const good = loadAttachments([{ path: file("ok.txt", "hi") }]);
+    assert.equal(good.ok, true);
+  });
+
+  test("size limit: a total over 3 MiB is refused; exactly at the limit passes", () => {
+    const half = Math.floor(ATTACHMENT_TOTAL_MAX_BYTES / 2); // divisible by 3, so no padding slack
+    const a = file("a.bin", Buffer.alloc(half));
+    const b = file("b.bin", Buffer.alloc(half));
+    const c = file("c.bin", Buffer.alloc(1));
+    const atLimit = loadAttachments([{ path: a }, { path: b }]);
+    assert.equal(atLimit.ok, true);
+    assert.equal(atLimit.ok && atLimit.totalBytes, ATTACHMENT_TOTAL_MAX_BYTES);
+    const over = loadAttachments([{ path: a }, { path: b }, { path: c }]);
+    assert.equal(over.ok, false);
+    assert.equal(!over.ok && over.error, "attachments_too_large");
+    assert.match(!over.ok ? over.detail : "", /Nothing was sent/);
+  });
+
+  test("count limit: 11 files are refused before any is read", () => {
+    const paths = Array.from({ length: ATTACHMENT_MAX_COUNT + 1 }, (_, i) => ({ path: file(`${i}.txt`, "x") }));
+    const r = loadAttachments(paths);
+    assert.equal(!r.ok && r.error, "too_many_attachments");
+    assert.equal(loadAttachments(paths.slice(0, ATTACHMENT_MAX_COUNT)).ok, true);
+  });
+
+  test("a refused attachment sends NOTHING (no request is made)", async () => {
+    serve(() => json({ ok: true, status: "sent", requestId: REQ }, 201));
+    const r = (await sendEmailTool({ ...ARGS, attachments: [{ path: "relative.pdf" }] })) as Record<string, unknown>;
+    assert.equal(r.outcome, "refused");
+    assert.equal(r.error, "attachment_path_not_absolute");
+    assert.equal(calls.length, 0, "no request when an attachment is refused");
+    const big = file("big.bin", Buffer.alloc(ATTACHMENT_TOTAL_MAX_BYTES + 1));
+    const r2 = (await sendEmailTool({ ...ARGS, attachments: [{ path: big }] })) as Record<string, unknown>;
+    assert.equal(r2.error, "attachments_too_large");
+    assert.equal(calls.length, 0);
+  });
+
+  test("payload: attachments go to the API as { filename, contentType, contentBase64 }", async () => {
+    serve(() => json({ ok: true, status: "sent", requestId: REQ, sendId: "s_1" }, 201));
+    const pdfBytes = Buffer.from("%PDF-1.4 fake pdf bytes \x00\x01\xff");
+    const pdf = file("Invoice March.pdf", pdfBytes);
+    const csv = file("data.bin", "a,b\n1,2\n");
+    const r = (await sendEmailTool({
+      ...ARGS,
+      attachments: [{ path: pdf }, { path: csv, filename: "report.csv" }, { path: csv, filename: "x.dat", contentType: "text/x-custom" }],
+    })) as Record<string, unknown>;
+    assert.equal(r.outcome, "sent");
+    assert.equal(calls.length, 1);
+    const body = JSON.parse(calls[0].body);
+    assert.deepEqual(body.attachments, [
+      { filename: "Invoice March.pdf", contentType: "application/pdf", contentBase64: pdfBytes.toString("base64") },
+      { filename: "report.csv", contentType: "text/csv", contentBase64: Buffer.from("a,b\n1,2\n").toString("base64") },
+      { filename: "x.dat", contentType: "text/x-custom", contentBase64: Buffer.from("a,b\n1,2\n").toString("base64") },
+    ]);
+    // Round-trip: the bytes decode back exactly.
+    assert.deepEqual(Buffer.from(body.attachments[0].contentBase64, "base64"), pdfBytes);
+    // The API's own base64 check passes.
+    for (const a of body.attachments) assert.match(a.contentBase64, /^[A-Za-z0-9+/=\s]+$/);
+    // The response describes what went by name/size/type only — never the contents.
+    const described = r.attachments as Array<Record<string, unknown>>;
+    assert.deepEqual(described[0], { filename: "Invoice March.pdf", contentType: "application/pdf", sizeBytes: pdfBytes.length });
+    assert.equal(JSON.stringify(r).includes(pdfBytes.toString("base64")), false, "contents never echoed back");
+  });
+
+  test("no attachments → the payload carries no attachments key (unchanged wire)", async () => {
+    serve(() => json({ ok: true, status: "sent", requestId: REQ }, 201));
+    await sendEmailTool(ARGS);
+    assert.equal("attachments" in JSON.parse(calls[0].body), false);
+    await sendEmailTool({ ...ARGS, attachments: [] });
+    assert.equal("attachments" in JSON.parse(calls[1].body), false);
+  });
+
+  test("the description says an attachment usually makes RadMail hold the send", () => {
+    assert.match(SEND_TOOL_DEF.description, /attachment usually makes it HOLD/i);
   });
 });

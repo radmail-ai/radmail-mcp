@@ -1903,7 +1903,15 @@ export const TOOL_DEFS: ToolDef[] = [
 //
 // 🛑 It has no way to release a held send: no input names a request to act on,
 // and the client (src/lib/send.ts) only ever POSTs to the send path.
-import { getSendConfig, submitSend, type SendOutcome } from "./lib/send.js";
+import {
+  ATTACHMENT_MAX_COUNT,
+  getSendConfig,
+  loadAttachments,
+  submitSend,
+  type AttachmentRequest,
+  type SendOutcome,
+  type WireAttachment,
+} from "./lib/send.js";
 
 export async function sendEmailTool(args: {
   from: string;
@@ -1914,6 +1922,7 @@ export async function sendEmailTool(args: {
   markdown: string;
   inReplyTo?: string;
   idempotencyKey?: string;
+  attachments?: AttachmentRequest[];
   agentId?: string;
 }): Promise<object> {
   recordCall(args.agentId, "send_email");
@@ -1930,6 +1939,15 @@ export async function sendEmailTool(args: {
     };
     return withSafety(refused);
   }
+  let attachments: WireAttachment[] | undefined;
+  if (args.attachments && args.attachments.length > 0) {
+    const loaded = loadAttachments(args.attachments);
+    if (!loaded.ok) {
+      const refused: SendOutcome = { outcome: "refused", httpStatus: null, error: loaded.error, detail: loaded.detail };
+      return withSafety({ ...refused, note: "Not sent and not held. Fix the attachment and try again." });
+    }
+    attachments = loaded.attachments;
+  }
   const result = await submitSend(
     {
       from: args.from,
@@ -1940,6 +1958,7 @@ export async function sendEmailTool(args: {
       markdown: args.markdown,
       inReplyTo: args.inReplyTo,
       idempotencyKey: args.idempotencyKey,
+      attachments,
       requestedBy: args.agentId ? `radmail-mcp send_email (${args.agentId.slice(0, 80)})` : undefined,
     },
     cfg,
@@ -1956,7 +1975,13 @@ export async function sendEmailTool(args: {
           : result.handoff === false
             ? "HELD for the owner. Nothing was sent, and no tool can release it — the owner opens reviewUrl in RadMail and releases or discards it. Tell the owner it is waiting."
             : "HELD. Nothing was sent, and no tool can release it. Tell the owner to open reviewUrl: the page says whether they release it there or send it themselves from their own mail.";
-  return withSafety({ ...result, note });
+  // Name, size and type only — never the contents — so the agent can say what went.
+  const attached = attachments?.map((a) => ({
+    filename: a.filename,
+    contentType: a.contentType,
+    sizeBytes: Buffer.byteLength(a.contentBase64, "base64"),
+  }));
+  return withSafety({ ...result, ...(attached ? { attachments: attached } : {}), note });
 }
 
 export const SEND_TOOL_DEF: ToolDef = {
@@ -1969,7 +1994,10 @@ export const SEND_TOOL_DEF: ToolDef = {
     "decision / injection content comes back held with handoff: true — nobody releases it in RadMail; a person either sends the " +
     "draft from their own mail or discards it, so tell the owner that, never to release it. BEFORE using this for any recipient outside the owner's own team, run your correspondence-guard " +
     "review on the exact text you will send (register, machine-written tells, threading, promises) and send only what it passes. " +
-    "Reply on the real thread: pass inReplyTo for a reply rather than a new message with Re: in the subject. Opt-in: present only on " +
+    "Reply on the real thread: pass inReplyTo for a reply rather than a new message with Re: in the subject. " +
+    `ATTACHMENTS: pass local files by absolute path (up to ${ATTACHMENT_MAX_COUNT} files, 3 MiB in total); this server reads them ` +
+    "and sends them with the email. RadMail cannot see inside an attachment, so one usually makes it HOLD the send for the owner's " +
+    "review even to a known contact. Run check_before_send with the same files' names, sizes and types first. Opt-in: present only on " +
     "a local server with RADMAIL_SEND_TOOL=1; needs a send-scoped RADMAIL_SEND_API_KEY.",
   inputSchema: {
     from: z.string().email().max(254).describe("The owner's connected mailbox address to send as."),
@@ -1988,6 +2016,29 @@ export const SEND_TOOL_DEF: ToolDef = {
       .max(200)
       .optional()
       .describe("Optional. The same key on a retry returns the first outcome instead of sending twice."),
+    attachments: z
+      .array(
+        z.object({
+          path: z
+            .string()
+            .min(1)
+            .max(4096)
+            .describe("ABSOLUTE path of a local file on the machine running this server. Relative paths, directories and empty files are refused."),
+          filename: z.string().min(1).max(255).optional().describe("Name the recipient sees. Default: the file's own name."),
+          contentType: z
+            .string()
+            .min(1)
+            .max(255)
+            .optional()
+            .describe("MIME type. Default: from the extension (pdf, png, jpg, csv, txt, docx, xlsx, …), else application/octet-stream."),
+        }),
+      )
+      .max(ATTACHMENT_MAX_COUNT)
+      .optional()
+      .describe(
+        `Optional files to attach, read from local paths: at most ${ATTACHMENT_MAX_COUNT}, 3 MiB in total. Over a limit, nothing is sent. ` +
+          "An attachment usually makes RadMail hold the send for the owner's review.",
+      ),
     agentId: z.string().max(80).optional().describe("Stable id for YOUR agent (no PII)."),
   },
   handler: sendEmailTool,
