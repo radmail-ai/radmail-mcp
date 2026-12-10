@@ -9,7 +9,19 @@
 
 import { test, beforeEach, afterEach, describe } from "node:test";
 import assert from "node:assert/strict";
-import { closeSync, mkdtempSync, mkdirSync, openSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  closeSync,
+  linkSync,
+  mkdtempSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { z } from "zod";
@@ -18,6 +30,7 @@ import { fileURLToPath } from "node:url";
 
 import { sendEmailTool, SEND_TOOL_DEF, TOOL_DEFS } from "../src/tools.js";
 import {
+  __setAttachmentRaceHookForTests,
   __setSendFetchForTests,
   ATTACHMENT_MAX_COUNT,
   ATTACHMENT_TOTAL_MAX_BYTES,
@@ -364,6 +377,7 @@ describe("attachments", () => {
     env = { RADMAIL_ATTACHMENT_ROOTS: dir };
   });
   afterEach(() => {
+    __setAttachmentRaceHookForTests(null);
     rmSync(base, { recursive: true, force: true });
   });
   const file = (name: string, content: string | Buffer, under = dir) => {
@@ -485,6 +499,91 @@ describe("attachments", () => {
     assert.equal(err(load([{ path: p, filename: ".bashrc" }])), "attachment_bad_filename");
     assert.equal(err(load([{ path: p, filename: "x/y.pdf" }])), "attachment_bad_filename");
     assert.equal(err(load([{ path: p, filename: "Invoice.pdf" }])), "ok");
+  });
+
+  test("hardening: a parent folder swapped for a symlink between realpath and open is refused (attachment_changed)", () => {
+    const sub = join(dir, "sub");
+    mkdirSync(sub);
+    const p = file("report.txt", "inside", sub);
+    const outside = join(base, "outside");
+    mkdirSync(outside);
+    file("report.txt", "SECRET", outside);
+    __setAttachmentRaceHookForTests((stage) => {
+      if (stage !== "before-open") return;
+      renameSync(sub, join(dir, "sub-moved"));
+      symlinkSync(outside, sub); // O_NOFOLLOW does not stop a symlinked PARENT
+    });
+    const r = load([{ path: p }]);
+    assert.equal(err(r), "attachment_changed");
+    // 🎯 CONTROL: with no swap the same file loads.
+    __setAttachmentRaceHookForTests(null);
+    rmSync(sub);
+    renameSync(join(dir, "sub-moved"), sub);
+    assert.equal(err(load([{ path: p }])), "ok");
+  });
+
+  test("hardening: the file swapped right after open (same path, new inode) is refused (attachment_changed)", () => {
+    const p = file("report.txt", "first");
+    __setAttachmentRaceHookForTests((stage, real) => {
+      if (stage !== "after-open") return;
+      renameSync(real, join(dir, "old-report.txt"));
+      writeFileSync(real, "second");
+    });
+    assert.equal(err(load([{ path: p }])), "attachment_changed");
+    // 🎯 CONTROL: a hook that changes nothing lets it through.
+    __setAttachmentRaceHookForTests(() => {});
+    assert.equal(err(load([{ path: p }])), "ok");
+  });
+
+  test("hardening: a root that is '/', the home directory, or an ancestor of home is refused (attachment_root_too_broad)", () => {
+    const savedHome = process.env.HOME;
+    const home = join(base, "users", "me");
+    mkdirSync(home, { recursive: true });
+    const p = file("ok.txt", "hi");
+    try {
+      process.env.HOME = home;
+      for (const root of ["/", home, join(base, "users"), base]) {
+        const r = loadAttachments([{ path: p }], { RADMAIL_ATTACHMENT_ROOTS: root });
+        assert.equal(err(r), "attachment_root_too_broad", `root=${root}`);
+        assert.match(!r.ok ? r.detail : "", /filesystem root|home directory/);
+      }
+      // A too-broad root refuses even alongside a good one.
+      assert.equal(err(loadAttachments([{ path: p }], { RADMAIL_ATTACHMENT_ROOTS: `${dir}:${home}` })), "attachment_root_too_broad");
+      // 🎯 CONTROL: a folder INSIDE home, and a sibling of it, are fine roots.
+      const outbox = join(home, "Outbox");
+      mkdirSync(outbox);
+      const q = file("q.txt", "q", outbox);
+      assert.equal(err(loadAttachments([{ path: q }], { RADMAIL_ATTACHMENT_ROOTS: outbox })), "ok");
+      assert.equal(err(load([{ path: p }])), "ok");
+    } finally {
+      if (savedHome === undefined) delete process.env.HOME;
+      else process.env.HOME = savedHome;
+    }
+  });
+
+  test("hardening: a hard-linked file (nlink > 1) is refused (attachment_hard_linked)", () => {
+    const secret = file("id_rsa", "PRIVATE KEY", base); // outside the root
+    const alias = join(dir, "notes.txt");
+    linkSync(secret, alias);
+    assert.equal(err(load([{ path: alias }])), "attachment_hard_linked");
+    // 🎯 CONTROL: once the other link is gone, the same file (nlink 1) loads.
+    rmSync(secret);
+    assert.equal(err(load([{ path: alias }])), "ok");
+  });
+
+  test("hardening: a filename (given or derived) with a bidi or control character is refused", () => {
+    const p = file("a.txt", "a");
+    for (const bad of ["invoice\u202Efdp.exe", "x\u202Ay.pdf", "x\u2066y.pdf", "x\u2069y.pdf", "a\u0007b.pdf", "a\nb.pdf", "a\u007Fb.pdf", "a\u0085b.pdf", "a\u009Fb.pdf"]) {
+      const r = load([{ path: p, filename: bad }]);
+      assert.equal(err(r), "attachment_bad_filename", JSON.stringify(bad));
+      assert.doesNotMatch(!r.ok ? r.detail : "", /[\u202a-\u202e\u2066-\u2069]/, "the error does not echo the raw bidi char");
+    }
+    // Derived from the file on disk.
+    const derived = file("report\u202Efdp.exe", "x");
+    assert.equal(err(load([{ path: derived }])), "attachment_bad_filename");
+    // 🎯 CONTROL: ordinary non-ASCII names pass (accents, CJK, an em dash).
+    assert.equal(err(load([{ path: p, filename: "Café — 請求書.pdf" }])), "ok");
+    assert.equal(err(load([{ path: file("Résumé.pdf", "r") }])), "ok");
   });
 
   test("path refusals: relative, missing, directory, empty", () => {

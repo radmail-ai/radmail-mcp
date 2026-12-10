@@ -43,6 +43,7 @@ import {
   realpathSync,
   statSync,
 } from "node:fs";
+import { homedir } from "node:os";
 import { basename, extname, isAbsolute, resolve, sep } from "node:path";
 
 export const DEFAULT_API_URL = "https://app.radmail.ai";
@@ -121,23 +122,66 @@ export type LoadAttachmentsResult =
 /** The env var naming the only folders attachments may come from. */
 export const ATTACHMENT_ROOTS_ENV = "RADMAIL_ATTACHMENT_ROOTS";
 
+/** The user's home directory, realpath'd (falls back to the plain path if it cannot be resolved). */
+function realHome(): string {
+  const h = homedir();
+  try {
+    return realpathSync(h);
+  } catch {
+    return resolve(h);
+  }
+}
+
 /**
  * The operator's attachment roots, each realpath'd. Colon-separated absolute
  * folders; a relative or missing entry is dropped. Empty = attachments OFF.
+ * A root that is "/", the user's home directory, or any folder that CONTAINS
+ * the home directory is too broad (it would expose ~/.ssh, app config and the
+ * server's own key): it is listed in `tooBroad` with the reason, and the
+ * caller refuses every attachment until the operator fixes the setting.
  */
-export function attachmentRoots(env: NodeJS.ProcessEnv = process.env): Array<{ raw: string; real: string }> {
-  const out: Array<{ raw: string; real: string }> = [];
+export function attachmentRoots(env: NodeJS.ProcessEnv = process.env): {
+  roots: Array<{ raw: string; real: string }>;
+  tooBroad: Array<{ raw: string; real: string; why: string }>;
+} {
+  const roots: Array<{ raw: string; real: string }> = [];
+  const tooBroad: Array<{ raw: string; real: string; why: string }> = [];
+  const home = realHome();
   for (const part of (env[ATTACHMENT_ROOTS_ENV] ?? "").split(":")) {
     const raw = part.trim();
     if (!raw || !isAbsolute(raw)) continue;
+    let real: string;
     try {
-      const real = realpathSync(raw);
-      if (statSync(real).isDirectory()) out.push({ raw: resolve(raw), real });
+      real = realpathSync(raw);
+      if (!statSync(real).isDirectory()) continue;
     } catch {
-      // a root that does not exist allows nothing
+      continue; // a root that does not exist allows nothing
     }
+    const why =
+      real === sep
+        ? "it is the filesystem root"
+        : real === home
+          ? "it is your home directory"
+          : isInside(home, real)
+            ? `it contains your home directory (${home})`
+            : null;
+    if (why) tooBroad.push({ raw, real, why });
+    else roots.push({ raw: resolve(raw), real });
   }
-  return out;
+  return { roots, tooBroad };
+}
+
+/**
+ * Characters never allowed in an attachment name: C0 and C1 control characters
+ * (incl. DEL), and the bidirectional overrides/isolates U+202A–U+202E and
+ * U+2066–U+2069, which can make "invoice\u202Efdp.exe" display as "invoiceexe.pdf".
+ */
+export const FILENAME_FORBIDDEN_CHARS = /[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/;
+
+/** Test-only hook run just before and just after each attachment is opened (to simulate a swap race). */
+let raceHookForTests: ((stage: "before-open" | "after-open", real: string) => void) | null = null;
+export function __setAttachmentRaceHookForTests(fn: typeof raceHookForTests): void {
+  raceHookForTests = fn;
 }
 
 /** Is `p` the folder `root` or inside it? Separator-safe: /foo/bar-evil is not inside /foo/bar. PURE. */
@@ -178,7 +222,10 @@ export function readCapped(fd: number, cap: number): Buffer {
  * is sent — when the operator set no RADMAIL_ATTACHMENT_ROOTS; a relative path;
  * a path whose real location (symlinks resolved) is outside every root; any
  * hidden ("."-prefixed) segment, before or after resolving; a missing file; a
- * directory, FIFO, device or anything not a regular file; an empty file; more
+ * directory, FIFO, device or anything not a regular file; a hard-linked file
+ * (nlink > 1); an empty file; a filename with a control or bidi character; a
+ * root that is "/", the home directory or an ancestor of it; a path that changed
+ * between resolving and opening; more
  * than ATTACHMENT_MAX_COUNT files; or a total over ATTACHMENT_TOTAL_MAX_BYTES.
  * Each file is opened ONCE; type and size come from that handle (fstat) and at
  * most the remaining budget + 1 byte is read from it.
@@ -189,7 +236,15 @@ export function loadAttachments(reqs: AttachmentRequest[], env: NodeJS.ProcessEn
     error,
     detail: `${detail} Nothing was sent.`,
   });
-  const roots = attachmentRoots(env);
+  const { roots, tooBroad } = attachmentRoots(env);
+  if (tooBroad.length > 0) {
+    return fail(
+      "attachment_root_too_broad",
+      `${ATTACHMENT_ROOTS_ENV} names ${tooBroad.map((r) => `"${r.raw}" (${r.why})`).join(", ")}. A root that is "/", ` +
+        "your home directory, or a folder containing it would expose keys and app config (~/.ssh, this server's own " +
+        "send key). Point it at a dedicated folder such as ~/Outbox and restart the server.",
+    );
+  }
   if (roots.length === 0) {
     return fail(
       "attachments_not_enabled",
@@ -229,17 +284,41 @@ export function loadAttachments(reqs: AttachmentRequest[], env: NodeJS.ProcessEn
     }
     let fd: number;
     try {
-      // O_NONBLOCK: opening a FIFO must not wait for a writer. O_NOFOLLOW: the
-      // resolved path must not have been swapped for a symlink since.
+      raceHookForTests?.("before-open", real);
+      // O_NONBLOCK: opening a FIFO must not wait for a writer. O_NOFOLLOW only
+      // stops the LAST component being a symlink; a parent folder swapped for a
+      // symlink after realpath would still be followed, so the check below
+      // re-resolves the path and matches it against the open handle.
       fd = openSync(real, fsConstants.O_RDONLY | fsConstants.O_NONBLOCK | fsConstants.O_NOFOLLOW);
+      raceHookForTests?.("after-open", real);
     } catch (e) {
       return fail("attachment_unreadable", `Could not open "${p}" (${e instanceof Error ? e.message : String(e)}).`);
     }
     let buf: Buffer;
     try {
       const st = fstatSync(fd);
+      // Post-open check: the path must still resolve to the same place, inside a
+      // root, and to the very file we hold open (same device and inode).
+      let again: string;
+      let onDisk: ReturnType<typeof statSync>;
+      try {
+        again = realpathSync(real);
+        onDisk = statSync(again);
+      } catch {
+        return fail("attachment_changed", `"${p}" changed while it was being opened; try again.`);
+      }
+      if (again !== real || !realRoots.some((r) => isInside(again, r)) || onDisk.dev !== st.dev || onDisk.ino !== st.ino) {
+        return fail("attachment_changed", `"${p}" changed while it was being opened (a folder or the file was swapped); refused.`);
+      }
       if (st.isDirectory()) return fail("attachment_is_directory", `"${p}" is a directory, not a file.`);
       if (!st.isFile()) return fail("attachment_not_a_file", `"${p}" is not a regular file.`);
+      if (st.nlink > 1) {
+        return fail(
+          "attachment_hard_linked",
+          `"${p}" has ${st.nlink} hard links; a hard link can make a file from outside the folder appear inside it, so ` +
+            "hard-linked files are never attached. Copy the file instead.",
+        );
+      }
       const remaining = ATTACHMENT_TOTAL_MAX_BYTES - total;
       // Largest raw size the server would still count within the remaining budget.
       const cap = Math.floor(remaining / 3) * 3;
@@ -259,6 +338,13 @@ export function loadAttachments(reqs: AttachmentRequest[], env: NodeJS.ProcessEn
     if (buf.length === 0) return fail("attachment_empty", `"${p}" is empty; RadMail refuses an empty attachment.`);
     total += serverCountedBytes(buf.length);
     const filename = req.filename?.trim() || basename(real);
+    if (FILENAME_FORBIDDEN_CHARS.test(filename)) {
+      const shown = filename.replace(new RegExp(FILENAME_FORBIDDEN_CHARS.source, "g"), (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
+      return fail(
+        "attachment_bad_filename",
+        `Attachment name "${shown}" contains a control or text-direction character; rename the file or pass a plain filename.`,
+      );
+    }
     if (filename.startsWith(".") || /[\\/]/.test(filename)) {
       return fail("attachment_bad_filename", `Attachment name "${filename}" may not start with "." or contain a slash.`);
     }
