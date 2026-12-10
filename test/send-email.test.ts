@@ -490,6 +490,6 @@ describe("attachments", () => {
   });
 
   test("the description says an attachment usually makes RadMail hold the send", () => {
-    assert.match(SEND_TOOL_DEF.description, /attachment usually makes it HOLD/i);
+    assert.match(SEND_TOOL_DEF.description, /cannot see inside an attachment, so one usually makes it HOLD the send/);
   });
 });
