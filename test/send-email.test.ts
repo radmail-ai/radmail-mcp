@@ -11,6 +11,7 @@ import { test, beforeEach, afterEach, describe } from "node:test";
 import assert from "node:assert/strict";
 import {
   closeSync,
+  existsSync,
   linkSync,
   mkdtempSync,
   mkdirSync,
@@ -37,6 +38,7 @@ import {
   contentTypeFor,
   isInside,
   loadAttachments,
+  secretLocation,
   mapSendResponse,
   readCapped,
   serverCountedBytes,
@@ -486,12 +488,108 @@ describe("attachments", () => {
     // After realpath: an innocent name that resolves to a hidden file inside the root.
     symlinkSync(join(dir, ".env"), join(dir, "notes.txt"));
     assert.equal(err(load([{ path: join(dir, "notes.txt") }])), "attachment_hidden_path");
-    // 🎯 CONTROL: a dotted ROOT itself does not block files under it; only segments below it count.
+    // A ROOT under a hidden folder is not trusted either: the whole path counts.
     const dottedRoot = join(base, ".outbox");
     mkdirSync(dottedRoot);
     const inDotted = file("report.pdf", "%PDF", dottedRoot);
-    assert.equal(err(loadAttachments([{ path: inDotted }], { RADMAIL_ATTACHMENT_ROOTS: dottedRoot })), "ok");
+    assert.equal(err(loadAttachments([{ path: inDotted }], { RADMAIL_ATTACHMENT_ROOTS: dottedRoot })), "attachment_hidden_path");
+    // 🎯 CONTROL: the same kind of file under a plain root loads.
     assert.equal(err(load([{ path: ok }])), "ok");
+  });
+
+  test("roots: RADMAIL_ATTACHMENT_ROOTS unset (key absent) means no attachments at all", () => {
+    const p = file("ok.txt", "hi");
+    const r = loadAttachments([{ path: p }], { HOME: base });
+    assert.equal(err(r), "attachments_not_enabled");
+    assert.match(!r.ok ? r.detail : "", /Nothing was sent/);
+    // 🎯 CONTROL: the same file with the root set loads.
+    assert.equal(err(load([{ path: p }])), "ok");
+  });
+
+  test("secret locations inside a root are refused: dot folders, Library/Keychains, .env*, *.pem, *.key", () => {
+    for (const d of [".ssh", ".aws", ".claude", ".config"]) {
+      mkdirSync(join(dir, d));
+      assert.equal(err(load([{ path: file("credentials.txt", "k", join(dir, d)) }])), "attachment_hidden_path", d);
+    }
+    for (const n of [".env", ".env.local", ".env.production"]) {
+      assert.equal(err(load([{ path: file(n, "SECRET=1") }])), "attachment_hidden_path", n);
+    }
+    mkdirSync(join(dir, "Library", "Keychains"), { recursive: true });
+    const kc = file("login.txt", "k", join(dir, "Library", "Keychains"));
+    assert.equal(err(load([{ path: kc }])), "attachment_secret_path");
+    mkdirSync(join(dir, "Library", "Application Support", "Claude"), { recursive: true });
+    const cfg = file("config.txt", "k", join(dir, "Library", "Application Support", "Claude"));
+    assert.equal(err(load([{ path: cfg }])), "attachment_secret_path");
+    for (const n of ["server.pem", "id.key", "cert.P12", "bundle.pfx", "SERVER.PEM"]) {
+      assert.equal(err(load([{ path: file(n, "-----BEGIN PRIVATE KEY-----") }])), "attachment_secret_path", n);
+    }
+    // A root that IS a secret location is refused outright.
+    assert.equal(
+      err(loadAttachments([{ path: kc }], { RADMAIL_ATTACHMENT_ROOTS: join(dir, "Library", "Keychains") })),
+      "attachment_root_too_broad",
+    );
+    // Case-folded: "library/keychains" is the same folder to the deny check.
+    assert.equal(secretLocation(join(base, "library", "keychains", "login.keychain-db")), "Library/Keychains");
+    assert.equal(secretLocation(join(base, "Outbox", "keynote-notes.pdf")), null);
+    // 🎯 CONTROL: ordinary names that merely contain these words load.
+    mkdirSync(join(dir, "Library", "Reports"), { recursive: true });
+    assert.equal(err(load([{ path: file("keychains-guide.pdf", "%PDF", join(dir, "Library", "Reports")) }])), "ok");
+    assert.equal(err(load([{ path: file("env-notes.txt", "n") }])), "ok");
+    assert.equal(err(load([{ path: file("key-dates.txt", "n") }])), "ok");
+  });
+
+  test("symlink escape: a link inside the root to an ssh key or Keychains outside it is refused", () => {
+    mkdirSync(join(base, ".ssh"));
+    const key = file("id_ed25519", "PRIVATE KEY", join(base, ".ssh"));
+    symlinkSync(key, join(dir, "invoice.pdf"));
+    assert.equal(err(load([{ path: join(dir, "invoice.pdf") }])), "attachment_outside_roots");
+    // Even when a root sits beside the secret, so the link stays "inside a root".
+    symlinkSync(join(base, ".ssh"), join(dir, "keys"));
+    assert.equal(
+      err(loadAttachments([{ path: join(dir, "keys", "id_ed25519") }], { RADMAIL_ATTACHMENT_ROOTS: `${dir}:${base}` })),
+      "attachment_hidden_path",
+    );
+    mkdirSync(join(base, "Library", "Keychains"), { recursive: true });
+    const kc = file("login.txt", "k", join(base, "Library", "Keychains"));
+    symlinkSync(kc, join(dir, "notes.txt"));
+    assert.equal(
+      err(loadAttachments([{ path: join(dir, "notes.txt") }], { RADMAIL_ATTACHMENT_ROOTS: `${dir}:${base}` })),
+      "attachment_secret_path",
+    );
+  });
+
+  test("🛑 case-insensitive volume: a lower-case spelling of the home directory is still the home directory", (t) => {
+    const savedHome = process.env.HOME;
+    const home = join(base, "Users", "Me");
+    mkdirSync(home, { recursive: true });
+    const lower = home.toLowerCase();
+    if (lower === home || !existsSync(lower)) {
+      t.skip("this volume is case-sensitive; the bypass cannot happen here");
+      return;
+    }
+    mkdirSync(join(home, "Library", "Keychains"), { recursive: true });
+    const kc = file("login.txt", "k", join(home, "Library", "Keychains"));
+    const p = file("ok.txt", "hi");
+    try {
+      process.env.HOME = home;
+      for (const root of [lower, join(base, "users").toLowerCase(), home.toUpperCase()]) {
+        const r = loadAttachments([{ path: p }], { RADMAIL_ATTACHMENT_ROOTS: root });
+        assert.equal(err(r), "attachment_root_too_broad", `root=${root}`);
+      }
+      // The keychain under the lower-cased home is unreachable whatever spelling is used.
+      assert.equal(
+        err(loadAttachments([{ path: kc.toLowerCase() }], { RADMAIL_ATTACHMENT_ROOTS: join(home, "Library").toLowerCase() })),
+        "attachment_secret_path",
+      );
+      // 🎯 CONTROL: a lower-cased spelling of a folder INSIDE home is still a fine root.
+      const outbox = join(home, "Outbox");
+      mkdirSync(outbox);
+      const q = file("q.txt", "q", outbox);
+      assert.equal(err(loadAttachments([{ path: q.toLowerCase() }], { RADMAIL_ATTACHMENT_ROOTS: outbox.toLowerCase() })), "ok");
+    } finally {
+      if (savedHome === undefined) delete process.env.HOME;
+      else process.env.HOME = savedHome;
+    }
   });
 
   test("filename override may not be hidden or carry a slash", () => {

@@ -122,11 +122,24 @@ export type LoadAttachmentsResult =
 /** The env var naming the only folders attachments may come from. */
 export const ATTACHMENT_ROOTS_ENV = "RADMAIL_ATTACHMENT_ROOTS";
 
+/**
+ * Resolve a path the way the OS stores it. 🛑 realpathSync (the JS version)
+ * keeps the case the caller typed, so on macOS's case-insensitive volumes
+ * "/users/me" resolved to "/users/me" and slipped past every comparison with
+ * the home directory as stored on disk (security review of #29). The native realpath
+ * returns the on-disk case, so the root, the home directory and the file are
+ * always compared in one spelling.
+ */
+const realpathNative = (p: string): string => realpathSync.native(p);
+
+/** Case-fold for DENY checks only (tighten-only: it can refuse more, never allow more). PURE. */
+const fold = (p: string): string => p.toLowerCase();
+
 /** The user's home directory, realpath'd (falls back to the plain path if it cannot be resolved). */
 function realHome(): string {
   const h = homedir();
   try {
-    return realpathSync(h);
+    return realpathNative(h);
   } catch {
     return resolve(h);
   }
@@ -152,19 +165,22 @@ export function attachmentRoots(env: NodeJS.ProcessEnv = process.env): {
     if (!raw || !isAbsolute(raw)) continue;
     let real: string;
     try {
-      real = realpathSync(raw);
+      real = realpathNative(raw);
       if (!statSync(real).isDirectory()) continue;
     } catch {
       continue; // a root that does not exist allows nothing
     }
+    // Compared case-folded as well: a second net under the native realpath.
     const why =
       real === sep
         ? "it is the filesystem root"
-        : real === home
+        : fold(real) === fold(home)
           ? "it is your home directory"
-          : isInside(home, real)
+          : isInside(fold(home), fold(real))
             ? `it contains your home directory (${home})`
-            : null;
+            : secretLocation(real) !== null
+              ? `it is inside ${secretLocation(real)}`
+              : null;
     if (why) tooBroad.push({ raw, real, why });
     else roots.push({ raw: resolve(raw), real });
   }
@@ -191,13 +207,39 @@ export function isInside(p: string, root: string): boolean {
 }
 
 /**
- * Any path segment (below whichever root `p` sits in, or the whole path when it
- * sits in none) that starts with "." — a hidden file or folder, ".", or "..".
+ * Any segment of the WHOLE path that starts with "." — a hidden file or folder
+ * (~/.ssh, ~/.aws, ~/.claude, ~/.config, .env*), ".", or "..". The root itself
+ * counts too: a root under a hidden folder is refused, not trusted. PURE.
  */
-function dotSegment(p: string, roots: string[]): string | null {
-  const root = roots.filter((r) => isInside(p, r)).sort((x, y) => y.length - x.length)[0];
-  const rest = root ? p.slice(root.length) : p;
-  return rest.split(sep).find((seg) => seg.startsWith(".")) ?? null;
+export function dotSegment(p: string): string | null {
+  return p.split(sep).find((seg) => seg.startsWith(".")) ?? null;
+}
+
+/** File types that are keys or certificates, never a document someone emails. */
+const SECRET_EXTENSIONS = new Set(["pem", "key", "p12", "pfx", "keychain", "keychain-db"]);
+
+/**
+ * A well-known secret location anywhere in the path, even inside a root:
+ * Library/Keychains, a hidden ssh/aws/claude/config folder, a .env file, or a
+ * key/certificate file. Case-folded, so "library/keychains" matches on a
+ * case-insensitive volume. Returns what it found, or null. PURE.
+ */
+export function secretLocation(p: string): string | null {
+  const segs = fold(p).split(sep).filter(Boolean);
+  for (let i = 0; i + 1 < segs.length; i++) {
+    if (segs[i] === "library" && segs[i + 1] === "keychains") return "Library/Keychains";
+    if (segs[i] === "library" && segs[i + 1] === "application support" && segs[i + 2] === "claude") {
+      return "Library/Application Support/Claude (this server's own send key)";
+    }
+  }
+  for (const seg of segs) {
+    if ([".ssh", ".aws", ".claude", ".config", ".gnupg"].includes(seg)) return seg;
+    if (seg.startsWith(".env")) return ".env file";
+  }
+  const last = segs[segs.length - 1] ?? "";
+  const dot = last.lastIndexOf(".");
+  if (dot > 0 && SECRET_EXTENSIONS.has(last.slice(dot + 1))) return `a .${last.slice(dot + 1)} key or certificate file`;
+  return null;
 }
 
 /**
@@ -220,8 +262,10 @@ export function readCapped(fd: number, cap: number): Buffer {
 /**
  * Read local files into the API's attachment shape. Refuses — before anything
  * is sent — when the operator set no RADMAIL_ATTACHMENT_ROOTS; a relative path;
- * a path whose real location (symlinks resolved) is outside every root; any
- * hidden ("."-prefixed) segment, before or after resolving; a missing file; a
+ * a path whose real location (symlinks resolved, in the on-disk case) is
+ * outside every root; any hidden ("."-prefixed) segment anywhere in the path,
+ * before or after resolving; a well-known secret location (Library/Keychains,
+ * .ssh, .aws, .claude, .config, .env*, *.pem, *.key …) even inside a root; a missing file; a
  * directory, FIFO, device or anything not a regular file; a hard-linked file
  * (nlink > 1); an empty file; a filename with a control or bidi character; a
  * root that is "/", the home directory or an ancestor of it; a path that changed
@@ -255,7 +299,6 @@ export function loadAttachments(reqs: AttachmentRequest[], env: NodeJS.ProcessEn
   if (reqs.length > ATTACHMENT_MAX_COUNT) {
     return fail("too_many_attachments", `${reqs.length} attachments; RadMail accepts at most ${ATTACHMENT_MAX_COUNT}.`);
   }
-  const rawRoots = roots.flatMap((r) => [r.raw, r.real]);
   const realRoots = roots.map((r) => r.real);
   const attachments: WireAttachment[] = [];
   const sources: string[] = [];
@@ -264,12 +307,16 @@ export function loadAttachments(reqs: AttachmentRequest[], env: NodeJS.ProcessEn
     const p = req.path;
     if (!isAbsolute(p)) return fail("attachment_path_not_absolute", `Attachment path "${p}" is not absolute; give the full path.`);
     const asked = resolve(p);
-    if (dotSegment(asked, rawRoots) !== null || p.split(sep).some((seg) => seg === "." || seg === "..")) {
+    if (dotSegment(asked) !== null || p.split(sep).some((seg) => seg === "." || seg === "..")) {
       return fail("attachment_hidden_path", `"${p}" goes through a hidden ("."-named) file or folder; those are never attached.`);
+    }
+    const askedSecret = secretLocation(asked);
+    if (askedSecret) {
+      return fail("attachment_secret_path", `"${p}" is in or is ${askedSecret}, where keys and credentials live; never attached.`);
     }
     let real: string;
     try {
-      real = realpathSync(asked);
+      real = realpathNative(asked);
     } catch {
       return fail("attachment_not_found", `No file at "${p}".`);
     }
@@ -279,8 +326,12 @@ export function loadAttachments(reqs: AttachmentRequest[], env: NodeJS.ProcessEn
         `"${p}" is not inside a folder this server may attach from (${ATTACHMENT_ROOTS_ENV}). Copy the file into one first.`,
       );
     }
-    if (dotSegment(real, realRoots) !== null) {
+    if (dotSegment(real) !== null) {
       return fail("attachment_hidden_path", `"${p}" resolves through a hidden ("."-named) file or folder; those are never attached.`);
+    }
+    const realSecret = secretLocation(real);
+    if (realSecret) {
+      return fail("attachment_secret_path", `"${p}" resolves to ${realSecret}, where keys and credentials live; never attached.`);
     }
     let fd: number;
     try {
@@ -302,7 +353,7 @@ export function loadAttachments(reqs: AttachmentRequest[], env: NodeJS.ProcessEn
       let again: string;
       let onDisk: ReturnType<typeof statSync>;
       try {
-        again = realpathSync(real);
+        again = realpathNative(real);
         onDisk = statSync(again);
       } catch {
         return fail("attachment_changed", `"${p}" changed while it was being opened; try again.`);
