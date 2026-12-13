@@ -1,6 +1,6 @@
 # RadMail MCP
 
-An email server for AI agents that will not draft or send mail about money, changed bank details, first contact, decisions or prompt injection. Those five classes stay with a person. The refusal is in code and does not depend on the model, and no prompt can talk RadMail into auto-sending them.
+An email operating system for AI agents that will not draft or send mail about money, changed bank details, first contact, decisions or prompt injection. Those five classes are human-only, forever. The refusal is in code and does not depend on the model, and no prompt can talk RadMail into auto-sending them.
 
 This is the Model Context Protocol (MCP) server for RadMail. Through it an agent can triage an inbox, see what needs a person right now, track the promises in a thread and draft replies to ordinary mail.
 

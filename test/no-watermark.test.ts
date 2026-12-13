@@ -36,7 +36,8 @@ const FILES = ["README.md", "SKILL.md", "llms.txt", "server.json", "smithery.yam
 for (const f of FILES) {
   test(`${f} carries no tool credit`, () => {
     const text = readFileSync(join(ROOT, f), "utf8");
-    assert.ok(text.length > 100, `${f} read as nearly empty: the scan would read nothing`);
+    // A floor, not a size check: glama.json is legitimately ~100 bytes.
+    assert.ok(text.length > 40, `${f} read as nearly empty: the scan would read nothing`);
     assert.deepEqual(watermarks(text), [], `${f} carries a watermark`);
   });
 }
@@ -51,7 +52,7 @@ test("every published tool description and the server instructions carry no tool
 
 test("CONTROL: the scan fires on each credit, and not on setup that names Claude", () => {
   assert.deepEqual(watermarks("🤖 Generated with [Claude Code](https://claude.com/claude-code)"), ["generated-with credit", "robot emoji"]);
-  assert.deepEqual(watermarks("Co-Authored-By: Claude <noreply@anthropic.com>"), ["Co-Authored-By trailer"]);
+  assert.deepEqual(watermarks("Co-Authored-By: Claude <noreply@example.com>"), ["Co-Authored-By trailer"]);
   assert.deepEqual(watermarks("Built with Claude"), ["built-with credit"]);
   assert.deepEqual(watermarks("claude mcp add radmail -- npx -y radmail-mcp (Claude Code, Claude Desktop)"), []);
   // The real README with a credit appended must fail: proves the file path reads real text.
