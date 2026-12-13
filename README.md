@@ -1,12 +1,10 @@
 # RadMail MCP
 
-**An email operating system for agents — with a refusal you can trust.**
+An email operating system for AI agents that will not draft or send mail about money, changed bank details, first contact, decisions or prompt injection. Those five classes are human-only, forever. The refusal is in code and does not depend on the model, and no prompt can talk RadMail into auto-sending them.
 
-Every inbox got an AI in 2026. None can be trusted to hit *send*. RadMail is the one that can — because the consequential actions are refused **in code, model-independent**: money, changed-banking details, first-contact senders, decisions, and prompt-injection are **human-only, forever**. No prompt can talk RadMail into auto-sending them.
+This is the Model Context Protocol (MCP) server for RadMail. Through it an agent can triage an inbox, see what needs a person right now, track the promises in a thread and draft replies to ordinary mail.
 
-This is the Model Context Protocol (MCP) server, so any AI agent can use the inbox.
-
-**If a fleet of MCP agents runs your execution layer while you sit in the decision seat, the inbox is the seat that needs a hard-stop first.** It's where a socially-engineered wire or banking change is irreversible — and where an autonomous process that can hit send can be talked into the loss. RadMail lets agents do the inbox's *work* (triage, the Right Now lane, commitment tracking, drafting) while money, changed banking, first contact, decisions, and prompt-injection stay human-only **by construction, not by a policy an agent could be argued out of**. That's what makes the company inbox delegable at all.
+If agents run your execution layer while you make the decisions, put the hard stop on the inbox first. A socially engineered wire or bank change can't be undone, and an agent that can press send can be talked into one. RadMail gives agents the inbox's routine work (triage, the Right Now lane, commitment tracking, drafting) and keeps those five classes human-only by construction, not by a policy an agent could argue its way around.
 
 ## Why it withholds the draft, not just the send
 
